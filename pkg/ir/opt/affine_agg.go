@@ -71,18 +71,17 @@ func foldAffineAggregatesTree(n ir.Node, protected bool) (ir.Node, int) {
 	return n, count
 }
 
-// foldAffineAggregate rewrites affine sum/avg calls over a common base
-// expression and finite numeric constant into shared sum/avg/count aggregates
-// followed by a post-aggregate Compute (and Project when helper columns are
-// added) that restores exact output column names, order, and types.
+// foldAffineAggregate rewrites provably exact affine sum/avg calls over a
+// common base expression into shared sum/avg aggregates followed by a
+// post-aggregate Compute (and Project when helper columns are added) that
+// restores exact output column names, order, and types.
 func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
 	if len(agg.Aggs) == 0 {
 		return agg, false
 	}
 	sumFunc, okSum := ir.LookupFunc("sum")
 	avgFunc, okAvg := ir.LookupFunc("avg")
-	cntFunc, okCnt := ir.LookupFunc("count")
-	if !okSum || !okAvg || !okCnt {
+	if !okSum || !okAvg {
 		return agg, false
 	}
 
@@ -108,9 +107,9 @@ func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
 		if !ok {
 			continue
 		}
-		// Skip sum(x * 0): for overflowing integer sums, float64(sum(x)) * 0
-		// would widen the result from int to float.
-		if fn == "sum" && m.kind == affineMul && isZeroIntLit(m.c) {
+		// Fold only when the rewrite provably preserves row-level
+		// arithmetic; see affineFoldExact.
+		if !affineFoldExact(m) {
 			continue
 		}
 		matches[i] = m
@@ -243,17 +242,7 @@ func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
 				newAggs = append(newAggs, a)
 				continue
 			}
-			var cntRef *ir.FieldRef
-			if sumNeedsCount(m) {
-				cntArg := numericCountArg(m.base)
-				var okCnt bool
-				cntRef, okCnt = ensureAgg("count", cntFunc, cntArg, a.Agg.Filter, "__affine_cnt_")
-				if !okCnt {
-					newAggs = append(newAggs, a)
-					continue
-				}
-			}
-			postExpr = buildAffineSumExpr(m, sumRef, cntRef, a.Agg.T)
+			postExpr = buildAffineSumExpr(m, sumRef, a.Agg.T)
 		} else {
 			avgRef, ok := ensureAgg("avg", avgFunc, m.base, a.Agg.Filter, "__affine_avg_")
 			if !ok {
@@ -443,95 +432,84 @@ func isZeroFloatLit(l *ir.Literal) bool {
 	return ok && v == 0
 }
 
-func sumNeedsCount(m affineMatch) bool {
+// affineFoldExact reports whether moving the match's constant operation from
+// per-row arithmetic to a post-aggregate expression preserves the aggregate's
+// result. Scalar row arithmetic wraps int64 values and rounds float64
+// results, while sum and avg accumulate exact intermediate values, so
+// distributing the constant changes results whenever the per-row operation
+// can wrap or round: 9223372036854775807 + 1 wraps to MinInt64 and
+// 9007199254740993.0 rounds to 9007199254740992.0. The rewrite is exact only
+// when the operation provably leaves every row value unchanged: adding or
+// subtracting zero with a matching-kind constant, multiplying by one, and,
+// for float-typed bases, negation and multiplication by -1, whose exact sign
+// flip distributes over round-to-nearest-even float sums. Dynamically typed
+// bases never fold: their per-row numeric coercion (strings that parse,
+// booleans) need not match the aggregate's own coercion and accumulation.
+func affineFoldExact(m affineMatch) bool {
+	kind := m.base.Type().Kind
 	switch m.kind {
-	case affineAdd, affineSub, affineRSub:
-		return !isZeroIntLit(m.c) && !isZeroFloatLit(m.c)
-	default:
-		return false
-	}
-}
-
-// numericCountArg returns an expression whose non-NULL rows match the rows
-// counted by sum(base): base itself when statically numeric, or base + 0 when
-// dynamic/string values may hold non-numeric text or booleans that sum ignores.
-func numericCountArg(base ir.Expr) ir.Expr {
-	if base.Type().IsNumeric() {
-		return base
-	}
-	return &ir.Binary{Op: ir.OpAdd, L: base, R: ir.IntLit(0), T: ir.Any}
-}
-
-func buildAffineSumExpr(m affineMatch, sumRef, cntRef *ir.FieldRef, outType ir.Type) ir.Expr {
-	countTerm := func() ir.Expr {
-		if isOneIntLit(m.c) {
-			return cntRef
-		}
-		t := ir.Int
-		if m.c.T.Kind == ir.KindFloat {
-			t = ir.Float
-		}
-		return &ir.Binary{Op: ir.OpMul, L: m.c, R: cntRef, T: t}
-	}
-	switch m.kind {
-	case affineAdd:
+	case affineAdd, affineSub:
 		if isZeroIntLit(m.c) {
-			return sumRef
+			return kind == ir.KindInt || kind == ir.KindFloat
 		}
-		if isZeroFloatLit(m.c) {
-			return &ir.Binary{Op: ir.OpAdd, L: sumRef, R: m.c, T: outType}
-		}
-		return &ir.Binary{Op: ir.OpAdd, L: sumRef, R: countTerm(), T: outType}
-	case affineSub:
-		if isZeroIntLit(m.c) {
-			return sumRef
-		}
-		if isZeroFloatLit(m.c) {
-			return &ir.Binary{Op: ir.OpSub, L: sumRef, R: m.c, T: outType}
-		}
-		return &ir.Binary{Op: ir.OpSub, L: sumRef, R: countTerm(), T: outType}
+		return isZeroFloatLit(m.c) && kind == ir.KindFloat
 	case affineRSub:
-		if isZeroIntLit(m.c) {
-			return &ir.Unary{Op: ir.OpNeg, X: sumRef, T: outType}
-		}
-		if isZeroFloatLit(m.c) {
-			return &ir.Binary{Op: ir.OpSub, L: m.c, R: sumRef, T: outType}
-		}
-		return &ir.Binary{Op: ir.OpSub, L: countTerm(), R: sumRef, T: outType}
+		// 0 - x wraps for x = MinInt64, so only the float form is exact.
+		return isZeroFloatLit(m.c) && kind == ir.KindFloat
 	case affineMul:
 		if isOneIntLit(m.c) {
-			return sumRef
+			return kind == ir.KindInt || kind == ir.KindFloat
 		}
-		return &ir.Binary{Op: ir.OpMul, L: sumRef, R: m.c, T: outType}
+		if kind == ir.KindFloat && isMinusOneAffineLit(m.c) {
+			return true
+		}
+		return isOneFloatLit(m.c) && kind == ir.KindFloat
 	case affineNeg:
+		// -x wraps for x = MinInt64; float negation is an exact sign flip.
+		return kind == ir.KindFloat
+	}
+	return false
+}
+
+// isMinusOneAffineLit reports whether the literal holds the value -1 as an
+// integer or float.
+func isMinusOneAffineLit(l *ir.Literal) bool {
+	if l == nil {
+		return false
+	}
+	switch v := l.V.(type) {
+	case int64:
+		return v == -1
+	case float64:
+		return v == -1
+	}
+	return false
+}
+
+func isOneFloatLit(l *ir.Literal) bool {
+	if l == nil {
+		return false
+	}
+	v, ok := l.V.(float64)
+	return ok && v == 1
+}
+
+// buildAffineSumExpr builds the post-aggregate expression for a folded sum
+// whose match passed affineFoldExact: the constant operation provably leaves
+// every row value unchanged, so the shared sum needs at most a sign flip.
+func buildAffineSumExpr(m affineMatch, sumRef *ir.FieldRef, outType ir.Type) ir.Expr {
+	if m.kind == affineRSub || m.kind == affineNeg ||
+		(m.kind == affineMul && isMinusOneAffineLit(m.c)) {
 		return &ir.Unary{Op: ir.OpNeg, X: sumRef, T: outType}
 	}
 	return sumRef
 }
 
+// buildAffineAvgExpr builds the post-aggregate expression for a folded avg
+// whose match passed affineFoldExact; see buildAffineSumExpr.
 func buildAffineAvgExpr(m affineMatch, avgRef *ir.FieldRef, outType ir.Type) ir.Expr {
-	switch m.kind {
-	case affineAdd:
-		if isZeroIntLit(m.c) {
-			return avgRef
-		}
-		return &ir.Binary{Op: ir.OpAdd, L: avgRef, R: m.c, T: outType}
-	case affineSub:
-		if isZeroIntLit(m.c) {
-			return avgRef
-		}
-		return &ir.Binary{Op: ir.OpSub, L: avgRef, R: m.c, T: outType}
-	case affineRSub:
-		if isZeroIntLit(m.c) {
-			return &ir.Unary{Op: ir.OpNeg, X: avgRef, T: outType}
-		}
-		return &ir.Binary{Op: ir.OpSub, L: m.c, R: avgRef, T: outType}
-	case affineMul:
-		if isOneIntLit(m.c) {
-			return avgRef
-		}
-		return &ir.Binary{Op: ir.OpMul, L: avgRef, R: m.c, T: outType}
-	case affineNeg:
+	if m.kind == affineRSub || m.kind == affineNeg ||
+		(m.kind == affineMul && isMinusOneAffineLit(m.c)) {
 		return &ir.Unary{Op: ir.OpNeg, X: avgRef, T: outType}
 	}
 	return avgRef
